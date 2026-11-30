@@ -13,6 +13,8 @@ import shutil
 import csv
 import json
 import hashlib
+import re
+import argparse
 import numpy as np
 from time import time
 from scipy.spatial import cKDTree
@@ -20,6 +22,7 @@ from scipy import __version__ as SCIPY_VERSION
 
 import MALD_model_Scaled_V5 as MALD
 import Initialize_field_Files_V5 as Init
+import All_Node_Comparison as ANC
 
 PROJECT_ROOT = Path(__file__).resolve().parent
 
@@ -27,7 +30,7 @@ PROJECT_ROOT = Path(__file__).resolve().parent
 def project_path(*parts):
     return PROJECT_ROOT.joinpath(*parts)
 
-FIELD_NODES_PATH = project_path(r"Mesh_Volume_Calculations\Field_Nodes.csv")
+FIELD_NODES_PATH = project_path("Mesh_Volume_Calculations", "Field_Nodes.csv")
 FIELD_NODE_VOLUME_COLUMN = 4 # Zero-based column index in the headerless Field_Nodes.csv: node_id, x_mm, y_mm, z_mm, node_control_volume_m3
 RESULT_BASENAME = "Lobule-Flow-Drug_Simulation_3D_V3-1200.txt"
 
@@ -269,6 +272,8 @@ def _read_hepatocyte_state(path: Path):
             raise ValueError(
                 f"{path}:{i + 1} has {len(splitLines)} columns; expected 15."
             )
+        if float(splitLines[0]) != i + 1:
+            raise ValueError(f"{path}:{i + 1}: node IDs must be ordered sequentially from 1")
         for x in range(10):
             hepatocytes_array[i][x] = float(splitLines[x + 1])
         hepatocytesZonation_array[i][0] = float(splitLines[-4])
@@ -369,7 +374,7 @@ def _read_field_nodes_and_volumes(path: Path, volume_col: int = FIELD_NODE_VOLUM
     if np.any(~np.isfinite(volumes)) or np.any(volumes <= 0):
         raise ValueError(f"{path} contains non-finite or non-positive element volumes")
     expected_ids = np.arange(1, len(ids) + 1)
-    if not np.array_equal(ids, expected_ids):
+    if not np.array_equal(data[:, 0], expected_ids):
         raise ValueError(
             f"{path} node ids must be sequential 1..{len(ids)}; "
             "this prevents APAP/volume/hepatocyte row mismatch."
@@ -453,7 +458,7 @@ def _read_comsol_apap_time_series(
     )
     return output_times_s, concentrations
 
-def run(
+def _run(
     firstIteration,
     totalIterations,
     timeIteration,
@@ -461,12 +466,46 @@ def run(
     mald_rtol=None,
     mald_atol=None,
     comparison_probe_ids=None,
+    *,
+    run_name="baseline",
+    resume=False,
+    initial_from=None,
+    checkpoint_nodes=100,
+    checkpoint_seconds=300.,
+    stop_after_nodes=None,
 ):
+    if (isinstance(firstIteration, bool) or int(firstIteration) != firstIteration
+            or isinstance(totalIterations, bool) or int(totalIterations) != totalIterations
+            or firstIteration < 0 or totalIterations <= firstIteration):
+        raise ValueError("Require integer 0 <= firstIteration < totalIterations")
+    firstIteration, totalIterations = int(firstIteration), int(totalIterations)
+    if not np.isfinite(timeIteration) or timeIteration <= 0:
+        raise ValueError("timeIteration must be positive and finite")
+    if not re.fullmatch(r"[A-Za-z0-9_-]+", run_name):
+        raise ValueError("run_name must use only letters, numbers, underscores or hyphens")
+    if int(checkpoint_nodes) != checkpoint_nodes or checkpoint_nodes < 1:
+        raise ValueError("checkpoint_nodes must be a positive integer")
+    if not np.isfinite(checkpoint_seconds) or checkpoint_seconds <= 0:
+        raise ValueError("checkpoint_seconds must be positive and finite")
+    if stop_after_nodes is not None and (int(stop_after_nodes) != stop_after_nodes or stop_after_nodes < 1):
+        raise ValueError("stop_after_nodes must be a positive integer")
+    if not np.isfinite(APAP_UPTAKE_RATE_S) or APAP_UPTAKE_RATE_S <= 0:
+        raise ValueError("This recorder requires a positive APAP uptake rate")
+    if OUTPUT_EVERY_N_INTERVALS < 1 or int(OUTPUT_EVERY_N_INTERVALS) != OUTPUT_EVERY_N_INTERVALS:
+        raise ValueError("OUTPUT_EVERY_N_INTERVALS must be a positive integer")
     # Record time for runtime stats
     time0 = time()
     # Create folder for the simulation results
     output_dir = project_path(fileNamePrefixe)
     output_dir.mkdir(parents=True, exist_ok=True)
+    store_dir = output_dir / "AllNodes" / run_name
+    run_output_dir = output_dir / "Runs" / run_name
+    if store_dir.exists() and not resume:
+        raise FileExistsError(f"{store_dir} exists. Use --resume or a new run name.")
+    if resume and not (store_dir / "checkpoint.json").exists():
+        raise FileNotFoundError(f"No checkpoint in {store_dir}")
+    if resume and initial_from is not None:
+        raise ValueError("Resume uses its own snapshot; omit initial_from")
 
     # Porosity constants retained from the original Pinto workflow.
     porosity_normal = 0.143
@@ -540,48 +579,45 @@ def run(
         f"{hepatocyte_weights.max():.6e}"
     )
 
-        # Only initialize the state files if this is the first iteration of the simulation.
-    if firstIteration == 0:
-        # Initialize state files from Field_Nodes.txt.
-        Init.Initialize_All_Files()
-    # Resume mode: check that the required restart files exist.
+    # Freeze initialization per run. Resuming never calls the initializer.
+    snapshot_path = (store_dir / "initial_snapshot.npz") if resume else (
+        Path(initial_from) / "initial_snapshot.npz" if initial_from is not None else None
+    )
+    if snapshot_path is not None:
+        with np.load(snapshot_path, allow_pickle=False) as snap:
+            if not np.array_equal(snap["coordinates"], field_coordinates) or not np.array_equal(snap["volumes"], node_control_volumes_m3):
+                raise ValueError("Initial snapshot does not match this mesh")
+            if int(snap["first_iteration"]) != firstIteration or float(snap["interval_s"]) != float(timeIteration):
+                raise ValueError("Initial snapshot uses a different start time or interval")
+            hepatocytes_array = snap["initial_states"].copy()
+            hepatocytesZonation_array = snap["zonation"].copy()
+            hepatocytesRandom_array = snap["random_values"].copy()
+            previous_status = snap["initial_status"].copy()
     else:
-        required_restart_files = [
-            project_path("Field_Hepatocytes.txt"),
-            project_path("hepatocytes_status_Hepatocytes.txt"),
-            project_path(r"Mesh_Volume_Calculations\Field_Zonation.txt"),
-        ]
-        
-        for restart_file in required_restart_files:
-            if not restart_file.exists():
-                raise FileNotFoundError(
-                    f"Cannot resume at iteration {firstIteration}: "
-                    f"{restart_file} is missing"
-                )
-
-    # Read the restart state once. It remains in memory for the entire run.
-    (
-        hepatocytesLines,
-        hepatocytes_array,
-        hepatocytesZonation_array,
-        hepatocytesRandom_array,
-    ) = _read_hepatocyte_state(project_path("Field_Hepatocytes.txt"))
-
-    expected_rows = len(hepatocytesLines)
-    if expected_rows != node_count:
-        raise ValueError(
-            f"Field_Hepatocytes contains {expected_rows} rows, but "
-            f"Field_Nodes contains {node_count} rows."
-        )
-
-    previous_status_text = _read_previous_status(
-        project_path("hepatocytes_status_Hepatocytes.txt"),
-        expected_rows,
-    )
-    previous_status = np.asarray(
-        [int(float(value)) for value in previous_status_text],
-        dtype=np.uint8,
-    )
+        if firstIteration == 0:
+            Init.Initialize_All_Files()
+        elif not project_path("Field_Hepatocytes.txt").exists() or not project_path("hepatocytes_status_Hepatocytes.txt").exists():
+            raise FileNotFoundError("Time-boundary restart requires state and status files")
+        (_, hepatocytes_array, hepatocytesZonation_array,
+         hepatocytesRandom_array) = _read_hepatocyte_state(project_path("Field_Hepatocytes.txt"))
+        previous_status_text = _read_previous_status(
+            project_path("hepatocytes_status_Hepatocytes.txt"), len(hepatocytes_array))
+        status_float = np.asarray(previous_status_text, dtype=float)
+        if not np.isfinite(status_float).all() or not np.isin(status_float, [0, 1, 2, 3]).all():
+            raise ValueError("Initial statuses must be integers 0..3")
+        previous_status = status_float.astype(np.uint8)
+    expected_rows = len(hepatocytes_array)
+    if (expected_rows != node_count or hepatocytes_array.shape != (node_count, 10)
+            or hepatocytesZonation_array.shape != (node_count, 3)
+            or hepatocytesRandom_array.shape != (node_count,)
+            or previous_status.shape != (node_count,)):
+        raise ValueError("Initialization dimensions do not match Field_Nodes")
+    if (not np.isfinite(hepatocytes_array).all()
+            or not np.isfinite(hepatocytesZonation_array).all()
+            or np.any(hepatocytesZonation_array < 0)
+            or not np.isfinite(hepatocytesRandom_array).all()
+            or not np.isin(previous_status, [0, 1, 2, 3]).all()):
+        raise ValueError("Invalid initialization")
 
     remaining_intervals = totalIterations - firstIteration
     if remaining_intervals <= 0:
@@ -595,24 +631,6 @@ def run(
         if n % OUTPUT_EVERY_N_INTERVALS == 0
         or n == totalIterations - 1
     ]
-    save_local_indices = np.asarray(
-        [n - firstIteration for n in save_iterations],
-        dtype=int,
-    )
-    save_slot_by_local_index = {
-        local_index: slot
-        for slot, local_index in enumerate(save_local_indices)
-    }
-
-    saved_states = np.empty(
-        (len(save_iterations), expected_rows, 10),
-        dtype=np.float64,
-    )
-    saved_status = np.empty(
-        (len(save_iterations), expected_rows),
-        dtype=np.uint8,
-    )
-
     print(
         f"Solving {expected_rows} independent MALD histories across "
         f"{remaining_intervals} intervals; saving iterations "
@@ -632,19 +650,11 @@ def run(
         f"atol={effective_atol.tolist()}"
     )
 
-    solver_nfev = 0
-    solver_njev = 0
-    solver_nlu = 0
-
-    # Logging only: the discrete additions, solver calls and state updates below
-    # retain their original numerical behavior.
-    comparison = _ComparisonRecorder(
-        output_dir, firstIteration, totalIterations, timeIteration,
-        field_coordinates, node_control_volumes_m3, hepatocyte_weights,
-        hepatocytes_array, hepatocytesZonation_array, hepatocytesRandom_array,
-        output_times_s,
-        COMPARISON_PROBE_IDS if comparison_probe_ids is None else comparison_probe_ids,
-        {
+    if (not np.isfinite(effective_rtol) or effective_rtol <= 0 or effective_atol.ndim > 1
+            or effective_atol.size not in (1, 10) or not np.isfinite(effective_atol).all()
+            or np.any(effective_atol <= 0)):
+        raise ValueError("Invalid solver tolerances")
+    settings = {
             "mald_rtol": float(effective_rtol), "mald_atol": effective_atol.tolist(),
             "mald_method": "Radau", "mald_max_step": "infinity (RunMALD default)",
             "apap_update": "A += uptake_rate_s * C * reference_cell_volume_m3 * interval_s",
@@ -665,142 +675,194 @@ def run(
             "mald_source_sha256": hashlib.sha256(Path(MALD.__file__).read_bytes()).hexdigest(),
             "numpy_version": np.__version__,
             "scipy_version": SCIPY_VERSION,
-        },
-    )
+        }
+    settings.update({
+        "recorder_sha256": hashlib.sha256(Path(ANC.__file__).read_bytes()).hexdigest(),
+        "first_iteration": firstIteration, "total_iterations": totalIterations,
+        "interval_s": float(timeIteration), "node_count": node_count,
+        "coordinates_sha256": ANC.array_digest(field_coordinates),
+        "volumes_sha256": ANC.array_digest(node_control_volumes_m3),
+        "initial_states_sha256": ANC.array_digest(hepatocytes_array),
+        "zonation_sha256": ANC.array_digest(hepatocytesZonation_array),
+        "random_values_sha256": ANC.array_digest(hepatocytesRandom_array),
+        "initial_status_sha256": ANC.array_digest(previous_status),
+        "aligned_comsol_fields_sha256": ANC.array_digest(exported_concentrations),
+    })
+    snapshot = dict(initial_states=hepatocytes_array, zonation=hepatocytesZonation_array,
+                    random_values=hepatocytesRandom_array, initial_status=previous_status,
+                    coordinates=field_coordinates, volumes=node_control_volumes_m3,
+                    weights=hepatocyte_weights, first_iteration=firstIteration,
+                    interval_s=float(timeIteration))
+    store = ANC.AllNodeStore(store_dir, settings, snapshot, resume=resume,
+                             checkpoint_nodes=checkpoint_nodes,
+                             checkpoint_seconds=checkpoint_seconds)
+    run_output_dir.mkdir(parents=True, exist_ok=True)
+    start_node = store.next_node
+    stop_node = expected_rows if stop_after_nodes is None else min(expected_rows, start_node + int(stop_after_nodes))
+    print(f"Starting at node {start_node + 1}; {start_node} nodes already committed", flush=True)
+    try:
+        for k in range(start_node, stop_node):
+            state = hepatocytes_array[k].copy()
+            history = np.full((remaining_intervals + 1, 10), np.nan)
+            history[0] = state
+            additions = np.full(remaining_intervals, np.nan)
+            statuses = np.empty(remaining_intervals, dtype=np.uint8)
+            auc = np.zeros(3)
+            minima, maxima = state[:3].copy(), state[:3].copy()
+            min_times = np.full(3, firstIteration * float(timeIteration))
+            max_times = min_times.copy()
+            sampled_minima = state.copy()
+            drift = 0.
+            counters = np.zeros(3)
+            initial_hzl = float(state[3:6].sum())
+            status = int(previous_status[k])
+            for j, n in enumerate(range(firstIteration, totalIterations)):
+                concentration = float(exported_concentrations[k, n]) if n < exported_field_count else 0.
+                added = (APAP_UPTAKE_RATE_S * concentration
+                         * REFERENCE_HEPATOCYTE_VOLUME_M3 * float(timeIteration))
+                additions[j] = added
+                state[0] += added
+                solution = MALD.RunMALD(
+                    state, float(timeIteration), *hepatocytesZonation_array[k],
+                    rtol=effective_rtol, atol=effective_atol, dense_output=True)
+                if not solution.success or solution.t[-1] != float(timeIteration):
+                    raise RuntimeError(f"Node {k + 1}, interval {n}: solver did not reach interval end")
+                iauc, lo, hi, lot, hit, sample_min, interval_drift = ANC.interval_diagnostics(
+                    solution, reference_hzl=initial_hzl)
+                auc += iauc
+                lower, higher = lo < minima, hi > maxima
+                min_times[lower] = n * float(timeIteration) + lot[lower]
+                max_times[higher] = n * float(timeIteration) + hit[higher]
+                minima = np.minimum(minima, lo)
+                maxima = np.maximum(maxima, hi)
+                sampled_minima = np.minimum(sampled_minima, sample_min)
+                drift = max(drift, interval_drift)
+                counters += [solution.nfev, solution.njev, solution.nlu]
+                # Carry all ten states; no continuous APAP source is introduced.
+                state = solution.y[:, -1].copy()
+                history[j + 1] = state
+                status = _classify_status(float(state[3]), float(state[4]), float(state[5]),
+                                          float(state[6]), float(hepatocytesRandom_array[k]), status)
+                statuses[j] = status
+            store.write_node(k, history, additions, statuses, auc, minima, maxima,
+                             min_times, max_times,
+                             np.r_[counters, drift, remaining_intervals, sampled_minima])
+        store.checkpoint()
+        if store.next_node < expected_rows:
+            print(f"Paused after {store.next_node} nodes. Resume with identical settings and resume=True.")
+            print(f"Elapsed time for this invocation: {time() - time0:.1f} s; completed {store.next_node - start_node} additional nodes.")
+            return str(store_dir)
+        store.verify()
+        # Recreate summaries from committed records, so resume cannot double-count.
+        comparison = _ComparisonRecorder(
+            run_output_dir, firstIteration, totalIterations, timeIteration,
+            field_coordinates, node_control_volumes_m3, hepatocyte_weights,
+            hepatocytes_array, hepatocytesZonation_array, hepatocytesRandom_array,
+            output_times_s,
+            COMPARISON_PROBE_IDS if comparison_probe_ids is None else comparison_probe_ids,
+            settings)
+        store.populate_comparison(comparison)
+        counts = store.arrays["diagnostics"][:, :3].sum(axis=0)
+        solver_nfev, solver_njev, solver_nlu = counts.astype(np.int64)
+        # Views into disk-backed arrays; no full-history RAM allocation.
+        saved_states = store.arrays["states"]
+        saved_status = store.arrays["status"]
+        hepatocytes_array = saved_states[:, -1, :]
+        previous_status = saved_status[:, -1]
+        total_equivalent_hepatocytes = float(np.sum(hepatocyte_weights))
 
-    for k in range(expected_rows):
-        state = hepatocytes_array[k].copy()
+        # Write only the selected visualization outputs after all node histories
+        # are complete. These files contain the post-MALD state at each interval.
+        for save_slot, n in enumerate(save_iterations):
+            states = saved_states[:, n - firstIteration + 1, :]
+            statuses = saved_status[:, n - firstIteration]
 
-        node_history = np.empty(
-            (remaining_intervals, 10),
-            dtype=float,
-        )
-
-        for local_index, n in enumerate(
-            range(firstIteration, totalIterations)
-        ):
-            # Use this interval's exported COMSOL field.
-            # The existing continuation check permits zero only after
-            # the exported APAP field has become negligible.
-            if n < exported_field_count:
-                extracellular_apap = float(
-                    exported_concentrations[k, n]
-                )
-            else:
-                extracellular_apap = 0.0
-
-            # Add APAP ONCE before solving this interval.
-            added_apap_mol = (
-                APAP_UPTAKE_RATE_S
-                * extracellular_apap
-                * REFERENCE_HEPATOCYTE_VOLUME_M3
-                * float(timeIteration)
+            _write_hepatocyte_state(
+                run_output_dir / f"_Used-Field_Hepatocytes-{n}.txt",
+                states,
+                hepatocytesZonation_array,
+                hepatocytesRandom_array,
             )
-            state[0] += added_apap_mol
-            comparison.addition(
-                k, local_index, extracellular_apap, added_apap_mol, state
+            np.savetxt(
+                run_output_dir / f"_hepatocytes_status_Hepatocytes-{n}.txt",
+                statuses.astype(float),
+                fmt="%.1f",
             )
 
-            # Unforced MALD: metabolism proceeds from the updated state.
-            solution = MALD.RunMALD(
-                state,
-                float(timeIteration),
-                hepatocytesZonation_array[k, 0],
-                hepatocytesZonation_array[k, 1],
-                hepatocytesZonation_array[k, 2],
-                rtol=effective_rtol,
-                atol=effective_atol,
+            expected_damaged_cells = float(
+                np.sum(hepatocyte_weights * states[:, 4])
+            )
+            expected_lysed_cells = float(
+                np.sum(hepatocyte_weights * states[:, 5])
+            )
+            damaged_fraction_global = (
+                expected_damaged_cells / total_equivalent_hepatocytes
+            )
+            lysed_fraction_global = (
+                expected_lysed_cells / total_equivalent_hepatocytes
             )
 
-            solver_nfev += int(solution.nfev)
-            solver_njev += int(solution.njev)
-            solver_nlu += int(solution.nlu)
-
-            # Carry all ten states into the next interval.
-            state = solution.y[:, -1].copy()
-            node_history[local_index] = state
-            comparison.end(k, local_index, state)
-
-        hepatocytes_array[k] = node_history[-1]
-
-        # Status must still be evaluated at every biological interval because
-        # the existing categorical transition logic depends on prior status.
-        status = int(previous_status[k])
-        for local_index in range(remaining_intervals):
-            state = node_history[local_index]
-            status = _classify_status(
-                normal=float(state[3]),
-                damaged=float(state[4]),
-                lysed=float(state[5]),
-                regen=float(state[6]),
-                random_value=float(hepatocytesRandom_array[k]),
-                previous_status=status,
+            print(
+                f"Iteration {n} weighted injury: "
+                f"damaged_fraction={damaged_fraction_global:.6e}, "
+                f"lysed_fraction={lysed_fraction_global:.6e}, "
+                f"expected_damaged_cells={expected_damaged_cells:.6e}, "
+                f"expected_lysed_cells={expected_lysed_cells:.6e}"
             )
-            save_slot = save_slot_by_local_index.get(local_index)
-            if save_slot is not None:
-                saved_status[save_slot, k] = status
 
-        saved_states[:, k, :] = node_history[save_local_indices, :]
-        previous_status[k] = status
-
-        if (k + 1) % 1000 == 0 or k + 1 == expected_rows:
-            print(f"Completed MALD histories for {k + 1}/{expected_rows} nodes")
-
-    total_equivalent_hepatocytes = float(np.sum(hepatocyte_weights))
-
-    # Write only the selected visualization outputs after all node histories
-    # are complete. These files contain the post-MALD state at each interval.
-    for save_slot, n in enumerate(save_iterations):
-        states = saved_states[save_slot]
-        statuses = saved_status[save_slot]
-
+        # Write restart files once, using the final state from this invocation.
         _write_hepatocyte_state(
-            output_dir / f"_Used-Field_Hepatocytes-{n}.txt",
-            states,
+            project_path("Field_Hepatocytes.txt"),
+            hepatocytes_array,
             hepatocytesZonation_array,
             hepatocytesRandom_array,
         )
         np.savetxt(
-            output_dir / f"_hepatocytes_status_Hepatocytes-{n}.txt",
-            statuses.astype(float),
+            project_path("hepatocytes_status_Hepatocytes.txt"),
+            previous_status.astype(float),
             fmt="%.1f",
         )
 
-        expected_damaged_cells = float(
-            np.sum(hepatocyte_weights * states[:, 4])
-        )
-        expected_lysed_cells = float(
-            np.sum(hepatocyte_weights * states[:, 5])
-        )
-        damaged_fraction_global = (
-            expected_damaged_cells / total_equivalent_hepatocytes
-        )
-        lysed_fraction_global = (
-            expected_lysed_cells / total_equivalent_hepatocytes
-        )
+        comparison.finish(solver_nfev, solver_njev, solver_nlu, time() - time0)
+        store.finish()
+        print("Coverage PASS: all expected nodes and intervals saved; all records finite.")
+        time1 = time()
+        print(f"Total simulation time (s) = {time1 - time0} for simulation: {fileNamePrefixe}")
+    except BaseException:
+        # Save complete nodes only. A partially solved node is deliberately replayed.
+        try:
+            store.checkpoint()
+        except Exception as checkpoint_error:
+            print(f"Could not save latest checkpoint: {checkpoint_error}. Earlier checkpoint remains the recovery point.")
+        raise
+    finally:
+        store.close()
+    return str(store_dir)
 
-        print(
-            f"Iteration {n} weighted injury: "
-            f"damaged_fraction={damaged_fraction_global:.6e}, "
-            f"lysed_fraction={lysed_fraction_global:.6e}, "
-            f"expected_damaged_cells={expected_damaged_cells:.6e}, "
-            f"expected_lysed_cells={expected_lysed_cells:.6e}"
-        )
 
-    # Write restart files once, using the final state from this invocation.
-    _write_hepatocyte_state(
-        project_path("Field_Hepatocytes.txt"),
-        hepatocytes_array,
-        hepatocytesZonation_array,
-        hepatocytesRandom_array,
-    )
-    np.savetxt(
-        project_path("hepatocytes_status_Hepatocytes.txt"),
-        previous_status.astype(float),
-        fmt="%.1f",
-    )
+def run(*args, **kwargs):
+    # Initialization and legacy restart files are shared within one project.
+    with ANC.RunLock(project_path(".mald_replay.lock")):
+        return _run(*args, **kwargs)
 
-    comparison.finish(solver_nfev, solver_njev, solver_nlu, time() - time0)
-    time1 = time()
-    print(f"Total simulation time (s) = {time1 - time0} for simulation: {fileNamePrefixe}")
-    return
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description="All-node MALD replay with restartable recording")
+    parser.add_argument("--results-dir", required=True, help="Folder containing the COMSOL export")
+    parser.add_argument("--intervals", required=True, type=int, help="Same totalIterations as your existing setup")
+    parser.add_argument("--dt", type=float, default=1200., help="Existing coupling interval, seconds")
+    parser.add_argument("--first-iteration", type=int, default=0)
+    parser.add_argument("--run-name", default="baseline")
+    parser.add_argument("--resume", action="store_true")
+    parser.add_argument("--initial-from", type=Path, help="Prior run's AllNodes/name directory; reuse its INITIAL snapshot")
+    parser.add_argument("--tol-scale", type=float, default=1., help="Multiply BOTH MALD rtol and every atol by this factor")
+    parser.add_argument("--checkpoint-nodes", type=int, default=100)
+    parser.add_argument("--checkpoint-seconds", type=float, default=300.)
+    parser.add_argument("--stop-after-nodes", type=int, help="Pause after this many additional full node histories; later resume")
+    args = parser.parse_args()
+    run(args.first_iteration, args.intervals, args.dt, args.results_dir,
+        mald_rtol=MALD.MALD_RTOL*args.tol_scale,
+        mald_atol=np.asarray(MALD.MALD_ATOL)*args.tol_scale,
+        run_name=args.run_name, resume=args.resume, initial_from=args.initial_from,
+        checkpoint_nodes=args.checkpoint_nodes, checkpoint_seconds=args.checkpoint_seconds,
+        stop_after_nodes=args.stop_after_nodes)

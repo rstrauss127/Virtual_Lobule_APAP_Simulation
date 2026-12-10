@@ -1,11 +1,12 @@
 """Compare complete all-node runs on the same mesh and time grid.
 
-Without --limits, reports discrepancies without declaring convergence.
-With --limits, requires every node to satisfy each variable's absolute +
-relative allowance. If one run has exactly one extra trailing interval, compares
-the shared time prefix and explicitly excludes full-run AUC/extrema summaries,
-which cannot be truncated from the saved aggregate arrays. The finer run is a
-numerical reference, not ground truth.
+Without --limits or --an-scales, reports discrepancies without declaring
+acceptance. --limits applies global state/AUC tolerances. --an-scales applies
+the node-specific A/N criteria and the explicitly adopted GSH criterion from
+the node scale CSV and its companion manifest. If one run has exactly one extra
+trailing interval, compares the shared time prefix and explicitly excludes
+full-run AUC/extrema summaries, which cannot be truncated from the saved
+aggregate arrays. The finer run is a numerical reference, not ground truth.
 """
 from pathlib import Path
 import argparse
@@ -14,12 +15,14 @@ import json
 import numpy as np
 from All_Node_Comparison import STATE_NAMES, CHEMICAL_NAMES, atomic_json
 
-def load_predeclared_an_limits(path, patient_id, node_count):
+def load_node_scaled_ang_limits(path, manifest_path, patient_id, node_count):
     required = {
         "patient_id",
         "node_id",
         "A_absolute_limit_mol_per_cell",
         "N_absolute_limit_mol_per_cell",
+        "S_G_baseline_snapshot_max_abs_mol_per_cell",
+        "G_absolute_limit_mol_per_cell",
         "relative_limit",
     }
     by_node = {}
@@ -41,6 +44,8 @@ def load_predeclared_an_limits(path, patient_id, node_count):
             by_node[node_id] = (
                 float(row["A_absolute_limit_mol_per_cell"]),
                 float(row["N_absolute_limit_mol_per_cell"]),
+                float(row["S_G_baseline_snapshot_max_abs_mol_per_cell"]),
+                float(row["G_absolute_limit_mol_per_cell"]),
                 float(row["relative_limit"]),
             )
 
@@ -53,19 +58,66 @@ def load_predeclared_an_limits(path, patient_id, node_count):
 
     a_floor = np.array([by_node[i][0] for i in expected])
     n_floor = np.array([by_node[i][1] for i in expected])
-    relative = np.array([by_node[i][2] for i in expected])
+    g_scale = np.array([by_node[i][2] for i in expected])
+    g_floor = np.array([by_node[i][3] for i in expected])
+    relative = np.array([by_node[i][4] for i in expected])
 
     if not (
         np.isfinite(a_floor).all()
         and np.isfinite(n_floor).all()
+        and np.isfinite(g_scale).all()
+        and np.isfinite(g_floor).all()
         and np.isfinite(relative).all()
         and (a_floor >= 0).all()
         and (n_floor >= 0).all()
+        and (g_scale >= 0).all()
+        and (g_floor >= 0).all()
         and np.allclose(relative, 0.01, rtol=0, atol=1e-12)
     ):
-        raise ValueError("Invalid predeclared A/N limits in scale CSV.")
+        raise ValueError("Invalid A/N/G scale limits in scale CSV.")
 
-    return a_floor, n_floor, relative
+    if not np.allclose(g_floor, 0.001 * g_scale, rtol=1e-10, atol=0):
+        raise ValueError(
+            "G absolute limits must equal 0.001 times the sampled baseline G scale."
+        )
+
+    manifest_path = Path(manifest_path)
+    if not manifest_path.is_file():
+        raise ValueError(
+            f"GSH acceptance requires the companion scale manifest: {manifest_path}"
+        )
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    if (manifest.get("relative_acceptance_limit") != 0.01
+            or manifest.get("absolute_limit_fraction_of_node_scale") != 0.001):
+        raise ValueError("Scale manifest does not specify the adopted 1% / 0.1% rule.")
+    if str(patient_id) not in manifest.get("patients", {}):
+        raise ValueError(f"Patient {patient_id} is not documented in the scale manifest.")
+    stride = manifest.get("g_scale_sampling_stride_intervals")
+    interval_s = manifest.get("interval_s")
+    stride_s = manifest.get("g_scale_sampling_stride_s")
+    if (not isinstance(stride, int) or isinstance(stride, bool) or stride <= 0
+            or not isinstance(interval_s, (int, float))
+            or not isinstance(stride_s, (int, float))):
+        raise ValueError("Scale manifest is missing valid GSH snapshot stride metadata.")
+    if not np.isclose(float(stride_s), float(interval_s) * stride, rtol=0, atol=1e-9):
+        raise ValueError("Scale manifest GSH snapshot stride is internally inconsistent.")
+    if manifest.get("g_scale_is_sampled_snapshot_maximum") is not True:
+        raise ValueError("Scale manifest does not identify GSH scale as a sampled maximum.")
+    if manifest.get("g_scale_includes_final_post_interval_field") is not False:
+        raise ValueError("Scale manifest must state that final post-interval GSH is not sampled.")
+    scale_definition = manifest.get("G_scale_definition")
+    if not isinstance(scale_definition, str) or not scale_definition.strip():
+        raise ValueError("Scale manifest is missing the GSH scale definition.")
+
+    g_metadata = {
+        "manifest_path": str(manifest_path.resolve()),
+        "snapshot_stride_intervals": stride,
+        "snapshot_stride_s": float(stride_s),
+        "scale_definition": scale_definition,
+        "scale_is_full_trajectory_maximum": False,
+    }
+
+    return a_floor, n_floor, g_scale, g_floor, relative, g_metadata
 
 def compare(
     candidate_dir,
@@ -73,6 +125,7 @@ def compare(
     output_dir,
     limits_path=None,
     an_scales_path=None,
+    an_scales_manifest_path=None,
     patient_id=None,
 ):
     candidate_dir, reference_dir, output_dir = map(Path, (candidate_dir, reference_dir, output_dir))
@@ -120,8 +173,9 @@ def compare(
         )
     n = ci["node_count"]
 
-    an_limits = None
+    ang_limits = None
     predeclared_an_failed = None
+    adopted_gsh_failed = None
 
     if an_scales_path is not None:
         if limits_path is not None:
@@ -129,10 +183,15 @@ def compare(
         if patient_id is None:
             raise ValueError("--an-scales requires --patient-id.")
 
-        an_limits = load_predeclared_an_limits(
-            an_scales_path, patient_id, n
+        if an_scales_manifest_path is None:
+            an_scales_manifest_path = Path(an_scales_path).with_name(
+                "ANG_scales_run_manifest.json"
+            )
+        ang_limits = load_node_scaled_ang_limits(
+            an_scales_path, an_scales_manifest_path, patient_id, n
         )
         predeclared_an_failed = np.zeros((n, 3), dtype=bool)
+        adopted_gsh_failed = np.zeros(n, dtype=bool)
 
     arrays = []
     for folder, intervals in zip((candidate_dir, reference_dir),
@@ -207,15 +266,18 @@ def compare(
         c["states"] = c["states"][:, :t + 1, :]
         r["states"] = r["states"][:, :t + 1, :]
         c["added_apap"] = c["added_apap"][:, :t]
+        r["added_apap"] = r["added_apap"][:, :t]
 
-        if an_limits is not None:
-            a_floor, n_floor, relative = an_limits
+        if ang_limits is not None:
+            a_floor, n_floor, g_scale, g_floor, relative, g_metadata = ang_limits
             rel = relative[first:last, None]
 
             candidate_a = c["states"][:, :, 0]
             reference_a = r["states"][:, :, 0]
             candidate_n = c["states"][:, :, 1]
             reference_n = r["states"][:, :, 1]
+            candidate_g = c["states"][:, :, 2]
+            reference_g = r["states"][:, :, 2]
 
             candidate_post_a = (
                 c["states"][:, :-1, 0] + c["added_apap"]
@@ -240,7 +302,15 @@ def compare(
                     axis=1,
                 )
 
-        r["added_apap"] = r["added_apap"][:, :t]
+            g_allowed = np.maximum(
+                g_floor[first:last, None],
+                rel * np.maximum(np.abs(candidate_g), np.abs(reference_g)),
+            )
+            adopted_gsh_failed[first:last] = np.any(
+                np.abs(candidate_g - reference_g) > g_allowed,
+                axis=1,
+            )
+
         c["status"] = c["status"][:, :t]
         r["status"] = r["status"][:, :t]
         if not np.array_equal(c["added_apap"], r["added_apap"]):
@@ -301,14 +371,25 @@ def compare(
               "full_run_auc_extrema_compared": not prefix_only,
               "auc_extrema_note": ("Skipped: saved AUC/extrema arrays summarize different full-run horizons."
                                    if prefix_only else "Compared saved full-run AUC and dense extrema."),
-              "limits": limits, "limits_applied_to": labels,
-              "limits_not_applied_to": summary_labels if prefix_only else [],
+              "limits": limits,
+              "limits_applied_to": labels if limits is not None else [],
+              "limits_not_applied_to": (
+                  (summary_labels if prefix_only else [])
+                  if limits is not None else labels
+              ),
+              "node_scaled_acceptance_metrics": (
+                  ["state_A", "state_N", "state_GSH", "post_addition_APAP"]
+                  if ang_limits is not None else []
+              ),
               "node_error_columns": labels,
               "nodes_with_any_categorical_status_difference": status_disagreement_nodes,
               "candidate_rtol": ci["mald_rtol"], "reference_rtol": ri["mald_rtol"],
               "note": ("Same-mesh MALD tolerance comparison. A one-interval mismatch is handled by comparing "
                        "the shared physical-time prefix only; the extra trailing interval is reported and "
-                       "excluded. No limits means no pass/fail. Saved-time trajectories are not a "
+                       "excluded. When neither --limits nor --an-scales is supplied, no acceptance "
+                       "decision is made. With --an-scales, "
+                       "only A, N, GSH, and post-addition APAP use the node-scaled rules. "
+                       "Saved-time trajectories are not a "
                        "uniform-in-time error bound or a mesh/coupling-interval test."),
               "metrics": rows}
 
@@ -336,6 +417,41 @@ def compare(
         }
         np.save(output_dir / "predeclared_AN_node_failed.npy",
                 predeclared_an_failed)
+
+    if adopted_gsh_failed is not None:
+        g_scale = ang_limits[2]
+        g_floor = ang_limits[3]
+        g_metadata = ang_limits[5]
+        report["adopted_GSH_acceptance"] = {
+            "patient_id": patient_id,
+            "adoption_status": (
+                "Explicitly adopted in the validation protocol on 2026-11-30. "
+                "Application to existing run pairs is retrospective because their outputs predate adoption."
+            ),
+            "rule": "D_G <= max(0.001*S_G_node, 0.01*max(abs(G_candidate), abs(G_reference)))",
+            "scale_definition": g_metadata["scale_definition"],
+            "scale_sampling_stride_intervals": g_metadata["snapshot_stride_intervals"],
+            "scale_sampling_stride_s": g_metadata["snapshot_stride_s"],
+            "scale_is_full_trajectory_maximum": False,
+            "scale_manifest": g_metadata["manifest_path"],
+            "scale_summary_mol_per_cell": {
+                "minimum": float(np.min(g_scale)),
+                "median": float(np.median(g_scale)),
+                "maximum": float(np.max(g_scale)),
+            },
+            "absolute_floor_summary_mol_per_cell": {
+                "minimum": float(np.min(g_floor)),
+                "median": float(np.median(g_floor)),
+                "maximum": float(np.max(g_floor)),
+            },
+            "scope": "shared_prefix_only" if prefix_only else "full_shared_time_grid",
+            "nodes_exceeding_limit": int(adopted_gsh_failed.sum()),
+            "all_nodes_pass_within_compared_scope": bool(not adopted_gsh_failed.any()),
+            "full_horizon_pass": (
+                None if prefix_only else bool(not adopted_gsh_failed.any())
+            ),
+        }
+        np.save(output_dir / "adopted_GSH_node_failed.npy", adopted_gsh_failed)
     
     atomic_json(output_dir / "comparison_report.json", report)
     np.save(output_dir / "node_coordinates_mm.npy", coordinates)
@@ -356,6 +472,16 @@ def compare(
         if prefix_only:
             print("These results apply only to the shared time prefix.")
 
+    if adopted_gsh_failed is not None:
+        failed_nodes = int(adopted_gsh_failed.sum())
+        result = "PASS" if failed_nodes == 0 else "FAIL"
+        print(
+            f"Adopted GSH limit — state_GSH: {result}; "
+            f"{failed_nodes} nodes exceeded the limit."
+        )
+        if prefix_only:
+            print("The GSH result applies only to the shared time prefix.")
+
     elif limits is None:
         print("Pass/fail not assessed: no acceptance limits supplied.")
     elif prefix_only:
@@ -368,7 +494,6 @@ def compare(
             f"Every node within supplied limits: "
             f"{report['all_nodes_within_limits']}"
         )
-        print(f"Every node within supplied limits: {report['all_nodes_within_limits']}")
     return report
 
 
@@ -384,12 +509,16 @@ if __name__ == "__main__":
     )
     limit_group.add_argument(
         "--an-scales",
-        help="Node-level predeclared A/N scale CSV",
+        help="Node-level A/N/G scale CSV; companion ANG manifest is read beside it by default",
+    )
+    parser.add_argument(
+        "--an-scales-manifest",
+        help="Companion ANG scale manifest (defaults to ANG_scales_run_manifest.json beside the CSV)",
     )
     parser.add_argument(
         "--patient-id",
         type=int,
-        help="Patient ID to select from the node-level scale CSV",
+        help="Patient ID to select from the node-level A/N/G scale CSV",
     )
     a = parser.parse_args()
     
@@ -397,6 +526,8 @@ if __name__ == "__main__":
         parser.error("--an-scales requires --patient-id")
     if a.patient_id is not None and not a.an_scales:
         parser.error("--patient-id is only used with --an-scales")
+    if a.an_scales_manifest and not a.an_scales:
+        parser.error("--an-scales-manifest is only used with --an-scales")
 
     compare(
         a.candidate,
@@ -404,5 +535,6 @@ if __name__ == "__main__":
         a.output,
         limits_path=a.limits,
         an_scales_path=a.an_scales,
+        an_scales_manifest_path=a.an_scales_manifest,
         patient_id=a.patient_id,
     )

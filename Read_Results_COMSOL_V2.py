@@ -8,6 +8,9 @@ Random_number.
 
 Field_Nodes.csv must be headerless:
 id, x_mm, y_mm, z_mm, node_control_volume_m3.
+
+call horizontal iterations with --horizontal_iterations 0 18 36 84 138 198
+python "Read_Results_COMSOL_V2.py" --results-dir "Results/Results-1" --iterations 0,18,36,84,138,198 --horizontal --color-scale both
 """
 
 from __future__ import annotations
@@ -23,6 +26,7 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
+from PIL import Image, ImageDraw, ImageFont
 from scipy.spatial import Delaunay, QhullError, cKDTree
 
 
@@ -35,6 +39,7 @@ MALD_COLUMNS = [
 STATE_AMOUNT_COLUMNS = ("APAP", "NAPQI", "GSH")
 CELL_STATE_COLUMNS = ("Healthy", "Damaged", "Necrosed", "Regeneration")
 HEATMAP_COLUMNS = STATE_AMOUNT_COLUMNS
+DEFAULT_HORIZONTAL_ITERATIONS = (0, 18, 36, 84, 138, 198)
 STATUS_LABELS = {0.0: "Healthy", 1.0: "Damaged", 2.0: "Necrosed", 3.0: "Regenerated"}
 STATUS_COLORS = {0.0: "#2ca02c", 1.0: "#ff7f0e", 2.0: "#202020", 3.0: "#7f7f7f"}
 
@@ -791,6 +796,39 @@ def _plot_iterations(iterations: Sequence[int], every: int) -> List[int]:
     return sorted(set(selected))
 
 
+def _save_horizontal_plots(
+    panels: Dict[str, Dict[int, Path]], iterations: Sequence[int], output_dir: Path,
+) -> None:
+    """Assemble current-run PNGs into rows while preserving their colorbars."""
+    if not panels:
+        return
+    output_dir.mkdir(parents=True, exist_ok=True)
+    font = ImageFont.truetype(Path(matplotlib.get_data_path()) / "fonts/ttf/DejaVuSans.ttf", 48)
+    for graph, paths in panels.items():
+        sizes = []
+        for path in paths.values():
+            with Image.open(path) as panel:
+                sizes.append(panel.size)
+        width = max(size[0] for size in sizes)
+        height = max(size[1] for size in sizes)
+        gutter = 24
+        with Image.new("RGB", (len(iterations) * (width + gutter) - gutter, height), "white") as row:
+            draw = ImageDraw.Draw(row)
+            for index, iteration in enumerate(iterations):
+                left = index * (width + gutter)
+                path = paths.get(iteration)
+                if path is None:
+                    draw.multiline_text(
+                        (left + width // 2, height // 2),
+                        f"Iteration {iteration}\nPlot unavailable",
+                        fill="black", font=font, anchor="mm", align="center",
+                    )
+                    continue
+                with Image.open(path) as panel:
+                    row.paste(panel, (left + (width - panel.width) // 2, 0))
+            row.save(output_dir / f"{graph}_horizontal.png", dpi=(300, 300))
+
+
 def visualize_results(
     results_dir: str | Path,
     field_nodes: str | Path = PROJECT_ROOT / "Mesh_Volume_Calculations" / "Field_Nodes.csv",
@@ -803,6 +841,7 @@ def visualize_results(
     make_3d: bool = False,
     make_slices: bool = True,
     color_scale: str = "global",
+    horizontal_iterations: Sequence[int] = (),
 ) -> Path:
     results_dir = _resolve_project_path(results_dir)
     field_nodes = _resolve_project_path(field_nodes)
@@ -822,7 +861,13 @@ def visualize_results(
         requested = available
     else:
         requested = sorted(set(int(value) for value in iterations))
+    horizontal_order = tuple(dict.fromkeys(horizontal_iterations))
+    horizontal_set = set(horizontal_order)
     available_set = set(available)
+    if horizontal_order:
+        missing = [iteration for iteration in horizontal_order if iteration not in available_set]
+        if missing:
+            print(f"WARNING: horizontal iterations without MALD snapshots: {missing}")
 
     selected_iterations = [value for value in requested if value in available_set]
 
@@ -833,7 +878,9 @@ def visualize_results(
         )
 
     plot_iterations = _plot_iterations(selected_iterations, every)
-    plot_iteration_set = set(plot_iterations)
+    plot_iteration_set = set(plot_iterations) | horizontal_set
+    selected_iterations = sorted(set(selected_iterations) | (horizontal_set & available_set))
+    horizontal_panels: Dict[str, Dict[int, Path]] = {}
     needs_global_limits = (make_3d or make_slices) and color_scale in {"global", "both"}
     color_limits = _global_color_limits(results_dir, selected_iterations) if needs_global_limits else {}
 
@@ -1005,11 +1052,13 @@ def visualize_results(
             scales = _plot_scale_specs(statistics, global_limits, color_scale)
             if make_3d:
                 for scale_tag, limits, description in scales:
+                    graph = f"{prefix}_{scale_tag}_3d"
+                    path = iteration_dir / f"{graph}_iter_{iteration:04d}.png"
                     plot_3d_scatter(
-                        df, col,
-                        iteration_dir / f"{prefix}_{scale_tag}_3d_iter_{iteration:04d}.png",
-                        f"{title}\n{description}", limits, label, max_scatter_points,
+                        df, col, path, f"{title}\n{description}", limits, label, max_scatter_points,
                     )
+                    if iteration in horizontal_set:
+                        horizontal_panels.setdefault(graph, {})[iteration] = path
 
             if make_slices:
                 values = df[col].to_numpy(dtype=float)
@@ -1027,23 +1076,28 @@ def visualize_results(
                     grid = geometry.interpolate(values)
                     suffix = f"zq{int(round(quantile * 100)):02d}"
                     for scale_tag, limits, description in scales:
+                        graph = f"{prefix}_{scale_tag}_slice_{suffix}"
+                        path = iteration_dir / f"{graph}_iter_{iteration:04d}.png"
                         _render_slice_heatmap(
-                            grid, geometry,
-                            iteration_dir / f"{prefix}_{scale_tag}_slice_{suffix}_iter_{iteration:04d}.png",
-                            f"{title}\n{description}", limits, label, quantile,
+                            grid, geometry, path, f"{title}\n{description}", limits, label, quantile,
                         )
+                        if iteration in horizontal_set:
+                            horizontal_panels.setdefault(graph, {})[iteration] = path
 
-        # A uniform all-healthy/all-damaged image carries no information and
-        # was responsible for many redundant plot files. The summary CSV and
-        # status time-series still record uniform categorical states.
-        if "Status" in df and make_slices and df["Status"].nunique() > 1:
+        if "Status" in df and make_slices and (
+            df["Status"].nunique() > 1 or iteration in horizontal_set
+        ):
             for quantile in slice_quantiles:
                 suffix = f"zq{int(round(quantile * 100)):02d}"
+                graph = f"status_slice_{suffix}"
+                path = iteration_dir / f"{graph}_iter_{iteration:04d}.png"
                 plot_status_slice(
-                    df, iteration_dir / f"status_slice_{suffix}_iter_{iteration:04d}.png",
-                    f"Hepatocyte status at {time_hours:.2f} h (iteration {iteration})", quantile,
+                    df, path, f"Hepatocyte status at {time_hours:.2f} h (iteration {iteration})", quantile,
                 )
+                if iteration in horizontal_set:
+                    horizontal_panels.setdefault(graph, {})[iteration] = path
 
+    _save_horizontal_plots(horizontal_panels, horizontal_order, out_dir / "Horizontal")
     summary = pd.DataFrame(summary_rows).sort_values("iteration").reset_index(drop=True)
     summary.to_csv(out_dir / "mald_summary.csv", index=False)
 
@@ -1115,6 +1169,10 @@ def main() -> None:
         help="Also write 3D point clouds (off by default; slices are clearer and much smaller)",
     )
     parser.add_argument("--skip-slices", action="store_true")
+    parser.add_argument(
+        "--horizontal", action="store_true",
+        help="Stack spatial plots for iterations 0,18,36,84,138,198 in horizontal PNGs",
+    )
     args = parser.parse_args()
 
     quantiles = [float(item) for item in args.slice_quantiles.split(",") if item.strip()]
@@ -1130,6 +1188,7 @@ def main() -> None:
         make_3d=args.make_3d,
         make_slices=not args.skip_slices,
         color_scale=args.color_scale,
+        horizontal_iterations=DEFAULT_HORIZONTAL_ITERATIONS if args.horizontal else (),
     )
 
 
